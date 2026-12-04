@@ -8,6 +8,7 @@ A [Pi](https://github.com/earendil-works/pi) provider for **Google Antigravity**
 - Uses ACP protocol v1 over the official TypeScript SDK (`@agentclientprotocol/sdk`).
 - Supports streaming, cancellation, usage/quota reporting, persisted session restoration, and cost estimation from reference catalog rates.
 - Bridges compatible Pi tools over an authenticated loopback MCP server; `doctor`/`status` lists any omitted tools and reasons.
+- Answers native Antigravity questions through Pi selectors and text inputs, returning the answer to the same running ACP prompt. Dismissed, blocked, or headless questions are cancelled instead of leaving the agent waiting.
 - Supports persisted `default`, `auto-edit`, and `yolo` permission modes (default: `yolo`) with a single-use, fail-closed Pi permission broker for prompting modes.
 - Verifies managed ACP runtime installs and updates against an Ed25519-signed catalog (`automatic`, `notify`, or `manual` update modes).
 - Supports interactive browser OAuth, automatic SSH/headless OAuth relay, and `GEMINI_API_KEY` authentication.
@@ -102,7 +103,11 @@ Settings live in `$PI_CODING_AGENT_DIR/antigravity-acp-provider/config.json` (de
 - `permissions`: `yolo` (default), `auto_edit`, or `default`
 - `runtimeUpdates`: `automatic` (default), `notify`, or `manual` — see [`docs/RUNTIME-UPDATES.md`](docs/RUNTIME-UPDATES.md)
 - `toolActivity`: `compact` (default), `off`, or `full`
-- `nativeWorkflows`: `false` (default) — disables Antigravity's `run_workflow` tool via session metadata so it does not generate `skills/system/run-workflow/SKILL.md` in your workspace (requires a runtime supporting `disabledTools`; see [upstream #1330](https://github.com/google-antigravity/antigravity-cli/issues/1330)). Set to `true` and restart Pi to enable it.
+- `nativeWorkflows`: `false` (default) — excludes `run_workflow` so Antigravity does not generate `skills/system/run-workflow/SKILL.md` in your workspace (see [upstream #1330](https://github.com/google-antigravity/antigravity-cli/issues/1330)). Set to `true` to let the tool lists below control its availability.
+- `enabledTools`: unset by default — allow only the listed Antigravity built-in tool IDs, e.g. `["search_web", "read_url_content"]`. An empty array or a non-array value disables all built-in tools and leaves Pi MCP tools available.
+- `disabledTools`: `[]` (default) — deny the listed Antigravity built-in tool IDs, e.g. `["run_command", "generate_image"]`. The denylist wins when both lists are set. `run_workflow` is added to it while `nativeWorkflows` is `false`.
+
+Restart Pi after changing tool settings. These filters apply to new, loaded, and resumed ACP sessions. They do not filter Pi's `pi_*` MCP tools or replace permission controls, and require an ACP runtime that honors the metadata (verified on managed ACP 1.5.2).
 
 Saved ACP session bindings are stored beside `config.json` in `sessions.json`. Utility sessions (model discovery, quota, auth) run in `utility-cwd/` beside the config so they do not write into your workspace.
 
@@ -117,6 +122,19 @@ pi.events.emit("antigravity-acp:quota:request", { reply: (result) => { /* { ok: 
 `AntigravityQuotaSnapshot` is exported from `extensions/index.ts`:
 `{ at: number; groups: { displayName: string; buckets: { window: string; remainingFraction: number; resetTime?: string }[] }[] }`.
 
+### Error diagnostics
+
+A turn that fails with a provider error also carries one entry in the assistant message's `diagnostics`, so hosts and extensions can branch on fields instead of parsing `errorMessage`:
+
+```ts
+{ type: "antigravity-acp:error", timestamp, error: { name, message, code }, details? }
+```
+
+`error.code` is one of `auth`, `model`, `protocol`, `quota`, `spawn`, `timeout`, `process_exit`, `invalid_input` or `aborted`. Quota errors add `details`:
+
+- Account quota exhausted: `{ reason: "account_exhausted", model, resetAt? }`, with `resetAt` as an ISO 8601 time.
+- Persistent 429 `RESOURCE_EXHAUSTED`: `{ reason: "rate_limited", retries, nextRetryMs? }`.
+
 ## Reliability & diagnostics
 
 - **Early lifecycle & debug logs:** Valid requests emit Pi's `start` event before setup begins. Set `PI_ANTIGRAVITY_ACP_DEBUG=1` to write private, bounded JSONL phase/timing metadata logs under `$PI_CODING_AGENT_DIR/antigravity-acp-provider/debug/` (paths are listed in `status`/`doctor`). See [`docs/DIAGNOSTICS.md`](docs/DIAGNOSTICS.md).
@@ -124,6 +142,7 @@ pi.events.emit("antigravity-acp:quota:request", { reply: (result) => { /* { ok: 
 - **Rate limits & quota errors:** Account quota exhaustion and persistent HTTP 429 `RESOURCE_EXHAUSTED` retry loops (beyond 2 retries or 15s of announced retry delay) fail with a `quota` error starting with `Antigravity quota exceeded` so Pi does not auto-retry them.
 - **Slash commands in prompts:** Leading slashes (and `/plan`, `/usage`, `/logout`) are prefixed with an invisible `U+200B` so the ACP server passes them to the model as text rather than intercepting them.
 - **System instructions:** Kept outside truncated history (256 KiB UTF-8 limit); mid-turn instruction changes complete the active prompt and force a fresh session on the next turn.
+- **Steering:** A steer queued during a Pi-handled tool call is sent as the next request, with the tool result kept in history. Tools that run entirely inside Antigravity don't create a Pi tool boundary, so queued messages during those calls wait until the ACP turn returns. To use Pi tool boundaries instead, set `enabledTools` to `[]` and restart Pi. The task must have an equivalent Pi tool exposed through MCP.
 
 ## Security boundary
 
@@ -137,7 +156,7 @@ This provider launches a full coding agent with your OS privileges. **The defaul
 ## Compatibility
 
 - **Node.js:** `>=22.19.0` (CI tests 22.19.0 and 24).
-- **Pi & ACP:** Tested with Pi 1.5.x+, ACP SDK 2.8.0, and ACP protocol 1 (uses the full-v1 `/unstable` entrypoint for draft usage/lifecycle fields; does not enable experimental ACP v2).
+- **Pi & ACP:** Supports Pi 1.5.x+ (CI uses Pi 1.7.0), ACP SDK 2.12.0, and ACP protocol 1 (uses the full-v1 `/unstable` entrypoint for draft usage/lifecycle fields; does not enable experimental ACP v2).
 - **Platforms:** Linux x64/ARM64 (glibc only; Alpine/musl is rejected), macOS ARM64/Intel (see [Intel macOS caveat](#intel-macos-setup-caveat)), and Windows x64/ARM64. Bundled signed catalog approves Antigravity ACP releases through `1.5.2`.
 
 ## Development

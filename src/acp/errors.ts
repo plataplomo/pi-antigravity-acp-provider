@@ -9,14 +9,20 @@ export type AntigravityAcpErrorCode =
 	| "process_exit"
 	| "invalid_input";
 
+/** Machine-readable facts about an error, published in the assistant message's `diagnostics`. */
+export type AntigravityAcpErrorDetails = Record<string, string | number>;
+
 export class AntigravityAcpError extends Error {
+	readonly details: AntigravityAcpErrorDetails | undefined;
+
 	constructor(
 		readonly code: AntigravityAcpErrorCode,
 		message: string,
-		options?: ErrorOptions,
+		options?: ErrorOptions & { details?: AntigravityAcpErrorDetails },
 	) {
 		super(message, options);
 		this.name = "AntigravityAcpError";
+		this.details = options?.details;
 	}
 }
 
@@ -40,7 +46,8 @@ export function redact(text: string): string {
 		.replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/giu, "$1<redacted>@")
 		.replace(/(?:AIza|sk-|npm_|gh[opurs]_)[A-Za-z0-9_-]{12,}/gu, "<redacted>")
 		.replace(/\b(?:ya29\.|1\/\/)[A-Za-z0-9._~+/-]{12,}/gu, "<redacted>")
-		.replace(/((?:authorization|cookie|set-cookie)\s*[:=]\s*(?:(?:bearer|basic)\s+)?)[^\s,;]+/giu, "$1<redacted>")
+		.replace(/(\b(?:set-cookie|cookie)[ \t]*[:=][ \t]*)[^\r\n]+/giu, "$1<redacted>")
+		.replace(/(authorization\s*[:=]\s*(?:(?:bearer|basic)\s+)?)[^\s,;]+/giu, "$1<redacted>")
 		.replace(
 			/((?:["']?(?:access_token|refresh_token|id_token|client_secret|api[-_]?key)["']?)\s*[:=]\s*["']?)[^"'\s,;&}]+/giu,
 			"$1<redacted>",

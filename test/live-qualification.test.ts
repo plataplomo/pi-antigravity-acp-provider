@@ -1,9 +1,16 @@
-import type { Tool } from "@earendil-works/pi-ai";
+import { Agent } from "@earendil-works/pi-agent-core";
+import type { Model, Tool } from "@earendil-works/pi-ai";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { Type } from "typebox";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
+import { providerAcpEnvironment } from "../src/acp/credential-storage.js";
+import { resolveConfigPath } from "../src/config.js";
 import { PiMcpBridge } from "../src/mcp/bridge.js";
+import { AntigravityRuntime } from "../src/runtime.js";
 
 const enabled = process.env.PI_ANTIGRAVITY_ACP_QUALIFY === "1";
 
@@ -118,6 +125,96 @@ describe.skipIf(!enabled)("live Antigravity ACP qualification", () => {
 			expect(value).toBe("MCP_LIVE_OK");
 		} finally {
 			await Promise.all([acp.close(), bridge.close()]);
+		}
+	}, 180_000);
+
+	it("steers at the Pi tool boundary with Antigravity built-ins disabled", async () => {
+		const credentials = providerAcpEnvironment();
+		const cwd = process.cwd();
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-steering-"));
+		const marker = "STEERING_FIXTURE_" + crypto.randomUUID();
+		const steer = "Change of task: answer exactly STEER_DELIVERED. Do not call any more tools.";
+		const request = "Read marker.txt using a file-reading tool and report its contents. Prefer the native file reader if available; otherwise use the pi_steering_read MCP tool. Do not guess or use a terminal.";
+		let nativeCalls = 0;
+		const runtime = new AntigravityRuntime((options) => connection({
+			...options,
+			env: credentials,
+			handlers: {
+				...options.handlers,
+				onUpdate: (event) => {
+					if (event.update.sessionUpdate === "tool_call" && event.update.kind === "read") nativeCalls++;
+					options.handlers?.onUpdate?.(event);
+				},
+			},
+		}), "default");
+		try {
+			process.chdir(root);
+			fs.writeFileSync("marker.txt", marker);
+			vi.stubEnv("PI_CODING_AGENT_DIR", path.join(root, "profile"));
+			const config = resolveConfigPath();
+			fs.mkdirSync(path.dirname(config), { recursive: true });
+			fs.writeFileSync(config, "{}");
+			const models = await runtime.discoverModels(undefined);
+			const selected = models.find(({ modelId }) => /flash.*low/iu.test(modelId)) ?? models[0];
+			if (!selected) throw new Error("Antigravity advertised no models");
+			const model: Model<"antigravity-acp"> = {
+				id: selected.modelId, name: selected.name, api: "antigravity-acp", provider: "antigravity-acp", baseUrl: "",
+				reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 1_000_000, maxTokens: 8192,
+			};
+
+			const prompts: Array<{ hasSteer: boolean; results: string[] }> = [];
+			const streamFn: ConstructorParameters<typeof Agent>[0]["streamFn"] = (_model, context, options) => {
+				prompts.push({
+					hasSteer: context.messages.some((message) => message.role === "user" && message.content === steer),
+					results: context.messages.flatMap((message) => message.role === "toolResult"
+						? message.content.flatMap((block) => block.type === "text" ? [block.text] : []) : []),
+				});
+				return runtime.stream(model, context, options).stream;
+			};
+			const baseline = new Agent({ initialState: { model }, streamFn, sessionId: "native-baseline" });
+			await baseline.prompt(request);
+			expect(baseline.state.errorMessage).toBeUndefined();
+			expect(nativeCalls).toBeGreaterThan(0);
+			expect(JSON.stringify(baseline.state.messages.at(-1))).toContain(marker);
+
+			fs.writeFileSync(config, JSON.stringify({ enabledTools: [] }));
+			// Only the read-only fixture tool is exposed in this fresh session.
+			await runtime.setPermissionMode("yolo");
+			nativeCalls = 0;
+			prompts.length = 0;
+			let piCalls = 0;
+			const agent = new Agent({
+				initialState: {
+					model,
+					tools: [{
+						name: "steering_read", label: "Read steering fixture", description: "Read marker.txt from the test workspace.",
+						parameters: Type.Object({}),
+						async execute() {
+							piCalls++;
+							agent.steer({ role: "user", content: steer, timestamp: Date.now() });
+							return { content: [{ type: "text", text: fs.readFileSync("marker.txt", "utf8") }], details: null };
+						},
+					}],
+				},
+				streamFn, sessionId: "pi-only-steering",
+			});
+			await agent.prompt("Use the MCP tool named pi_steering_read (from the pi-bridge server) to read marker.txt, then report the result. You must call this tool, not a native tool or terminal, and must not guess.");
+			expect(agent.state.errorMessage).toBeUndefined();
+			expect(nativeCalls).toBe(0);
+			expect(piCalls, JSON.stringify({
+				last: agent.state.messages.at(-1),
+				omittedTools: (await runtime.snapshot()).processes.flatMap((process) => process.omittedTools),
+			})).toBe(1);
+			expect(prompts).toEqual([{ hasSteer: false, results: [] }, { hasSteer: true, results: [marker] }]);
+			expect(agent.state.messages.at(-1)).toMatchObject({
+				role: "assistant", stopReason: "stop", content: expect.arrayContaining([{ type: "text", text: "STEER_DELIVERED" }]),
+			});
+		} finally {
+			await runtime.close();
+			vi.unstubAllEnvs();
+			process.chdir(cwd);
+			fs.rmSync(root, { recursive: true, force: true });
 		}
 	}, 180_000);
 

@@ -38,6 +38,17 @@ const EXHAUSTED = /\bError 429, Message: .*, Status: RESOURCE_EXHAUSTED\b/u;
 const RETRY = /\bEncountered retryable api error\. retrying in\b(?: ((?:\d+(?:\.\d+)?(?:h|ms|m|s|us|µs|ns))+))?/u;
 const DURATION_MS: Record<string, number> = { h: 3_600_000, m: 60_000, s: 1_000, ms: 1, us: 1e-3, "µs": 1e-3, ns: 1e-6 };
 
+export function parseAcpRetry(line: string): { delayMs: number | undefined } | undefined {
+	const retry = RETRY.exec(line);
+	if (!retry) return undefined;
+	if (!retry[1]) return { delayMs: undefined };
+	let delayMs = 0;
+	for (const [, count, unit] of retry[1].matchAll(/(\d+(?:\.\d+)?)(h|ms|m|s|us|µs|ns)/gu)) {
+		delayMs += Number(count) * DURATION_MS[unit!]!;
+	}
+	return { delayMs: Number.isFinite(delayMs) ? delayMs : undefined };
+}
+
 /** Counts 429 RESOURCE_EXHAUSTED retries from agy's stderr; only a retry that follows the
  * exact 429 error counts, so prompt text, model names and other retryable errors do not. */
 export class ResourceExhaustionTracker {
@@ -50,21 +61,24 @@ export class ResourceExhaustionTracker {
 
 	constructor(private readonly onExhausted: (message: string) => void) {}
 
+	get retryCount(): number {
+		return this.retries;
+	}
+
+	/** The last announced retry delay, if agy's log line could be parsed. */
+	get nextRetryDelayMs(): number | undefined {
+		return this.nextDelayMs;
+	}
+
 	noteStderrLine(line: string): void {
 		if (this.done) return;
 		// Each retry follows its own error line; another API error supersedes a 429.
 		if (API_ERROR.test(line)) this.exhausted = EXHAUSTED.test(line);
-		const retry = RETRY.exec(line);
+		const retry = parseAcpRetry(line);
 		if (!retry || !this.exhausted) return;
 		this.exhausted = false;
 		this.retries += 1;
-		this.nextDelayMs = undefined;
-		if (retry[1]) {
-			this.nextDelayMs = 0;
-			for (const [, count, unit] of retry[1].matchAll(/(\d+(?:\.\d+)?)(h|ms|m|s|us|µs|ns)/gu)) {
-				this.nextDelayMs += Number(count) * DURATION_MS[unit!]!;
-			}
-		}
+		this.nextDelayMs = retry.delayMs;
 		const delayMs = this.nextDelayMs ?? RESOURCE_EXHAUSTED_UNKNOWN_DELAY_MS;
 		this.waitedMs += delayMs;
 		if (this.retries > RESOURCE_EXHAUSTED_MAX_RETRIES || this.waitedMs > RESOURCE_EXHAUSTED_GRACE_MS) {

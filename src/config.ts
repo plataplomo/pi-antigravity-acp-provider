@@ -11,6 +11,8 @@ export interface AntigravityAcpConfig {
 	runtimeUpdates: RuntimeUpdateMode;
 	toolActivity: ToolActivityMode;
 	nativeWorkflows: boolean;
+	enabledTools?: string[];
+	disabledTools: string[];
 }
 
 export function resolvePiAgentDir(): string {
@@ -58,17 +60,26 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 			runtimeUpdates?: unknown;
 			toolActivity?: unknown;
 			nativeWorkflows?: unknown;
+			enabledTools?: unknown;
+			disabledTools?: unknown;
 		};
 		return {
 			permissions: isPermissionMode(parsed.permissions) ? parsed.permissions : "yolo",
 			runtimeUpdates: isRuntimeUpdateMode(parsed.runtimeUpdates) ? parsed.runtimeUpdates : "automatic",
 			toolActivity: isToolActivityMode(parsed.toolActivity) ? parsed.toolActivity : "compact",
 			nativeWorkflows: parsed.nativeWorkflows === true,
+			...(parsed.enabledTools === undefined ? {} : { enabledTools: parseToolNames(parsed.enabledTools) }),
+			disabledTools: parseToolNames(parsed.disabledTools),
 		};
 	} catch {
 		// Missing or malformed configuration uses the documented defaults.
 	}
-	return { permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", nativeWorkflows: false };
+	return { permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", nativeWorkflows: false, disabledTools: [] };
+}
+
+function parseToolNames(value: unknown): string[] {
+	if (!Array.isArray(value)) return [];
+	return [...new Set(value.filter((entry): entry is string => typeof entry === "string").map((name) => name.trim()).filter(Boolean))];
 }
 
 export function savePermissionMode(mode: PermissionMode, file = resolveConfigPath()): void {

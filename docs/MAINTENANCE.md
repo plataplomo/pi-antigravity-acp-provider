@@ -4,7 +4,7 @@
 
 - Pi 1.5.x+; development packages (`@earendil-works/pi-ai` and `@earendil-works/pi-coding-agent`) are pinned together.
 - Node.js 22.19.0 and 24 are checked in CI; `@types/node` tracks the 24.x line.
-- ACP SDK 2.8.0 / protocol 1 (not experimental ACP v2), using the full-v1 `/unstable` entrypoint for draft usage and session lifecycle fields. Both stable configuration selectors and legacy Antigravity model APIs are supported and validated.
+- ACP SDK 2.12.0 / protocol 1 (not experimental ACP v2), using the full-v1 `/unstable` entrypoint for draft usage and session lifecycle fields. Both stable configuration selectors and legacy Antigravity model APIs are supported and validated.
 - Host-provided Pi packages remain `*` peer dependencies per Pi's package contract.
 
 ## Dependency updates

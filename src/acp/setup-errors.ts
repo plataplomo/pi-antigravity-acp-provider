@@ -13,5 +13,6 @@ export function runtimeSetupError(cause: unknown, release: { platform: string; v
 			"but host CLI authentication, quota, and session behavior are not fully supported by this provider. " +
 			"See the README Intel macOS setup caveat. This provider does not remove or replace code signatures."
 		: "Set AGY_ACP_BIN to a trusted manual installation if needed.";
-	return new AntigravityAcpError("spawn", `Google Antigravity ACP setup failed: ${errorMessage(cause)}. ${guidance}`, { cause });
+	const code = cause instanceof AcpOperationTimeoutError ? cause.code : "spawn";
+	return new AntigravityAcpError(code, `Google Antigravity ACP setup failed: ${errorMessage(cause)}. ${guidance}`, { cause });
 }

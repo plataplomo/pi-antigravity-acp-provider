@@ -31,6 +31,7 @@ describe("private bounded ACP diagnostics", () => {
 		log.identity({ name: "Antigravity ACP Server", version: "1.5.17" });
 		log.identity({ name: "PRIVATE_NAME", version: "1.5.17-PRIVATE_VERSION" });
 		log.stderr("HTTP 429 RESOURCE_EXHAUSTED retrying in 2s api_key=PRIVATE_KEY prompt=PRIVATE_PROMPT");
+		log.stderr("Encountered retryable api error. retrying in 1m2.5s");
 		log.stderr("SyntaxWarning PRIVATE_CONTENT");
 		log.stderr("PRIVATE_OTHER_STDERR");
 		await log.operation("initialize", async () => "PRIVATE_RESULT");
@@ -41,6 +42,7 @@ describe("private bounded ACP diagnostics", () => {
 		const events = records(log.filePath!);
 		expect(events).toContainEqual(expect.objectContaining({ event: "identity", name: "Antigravity ACP Server", version: "1.5.17" }));
 		expect(events).toContainEqual(expect.objectContaining({ event: "stderr", category: "retry", retryDelayMs: 2000 }));
+		expect(events).toContainEqual(expect.objectContaining({ event: "stderr", category: "retry", retryDelayMs: 62_500 }));
 		expect(events).toContainEqual(expect.objectContaining({ event: "operation_end", operation: "session/new", outcome: "error", code: "auth", durationMs: expect.any(Number) }));
 		if (process.platform !== "win32") {
 			expect(fs.statSync(log.filePath!).mode & 0o777).toBe(0o600);

@@ -4,6 +4,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { resolveConfigRoot } from "../config.js";
 import { AntigravityAcpError } from "./errors.js";
+import { parseAcpRetry } from "./quota.js";
 
 export const DIAGNOSTIC_FILE_BYTES = 256 * 1024;
 export const DIAGNOSTIC_FILE_COUNT = 10;
@@ -72,7 +73,8 @@ export class AcpDiagnostics {
 		if (/429|RESOURCE_EXHAUSTED/iu.test(line)) this.write({ event: "stderr", category: "rate-limit" });
 		if (/retry|backoff/iu.test(line)) {
 			const delay = /(?:retry(?:ing)?\s+(?:after|in)|delay)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(ms|s|seconds?)\b/iu.exec(line);
-			const ms = delay ? Number(delay[1]) * (delay[2]!.toLowerCase() === "ms" ? 1 : 1000) : undefined;
+			const ms = parseAcpRetry(line)?.delayMs
+				?? (delay ? Number(delay[1]) * (delay[2]!.toLowerCase() === "ms" ? 1 : 1000) : undefined);
 			this.write({ event: "stderr", category: "retry", ...(ms !== undefined && Number.isFinite(ms) ? { retryDelayMs: ms } : {}) });
 		}
 		if (/SyntaxWarning/iu.test(line)) this.write({ event: "stderr", category: "startup-warning" });

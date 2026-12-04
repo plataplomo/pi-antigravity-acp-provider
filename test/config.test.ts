@@ -18,6 +18,7 @@ import {
 
 const directories: string[] = [];
 const originalPiCodingAgentDir = process.env.PI_CODING_AGENT_DIR;
+const defaultToolSettings = { nativeWorkflows: false, disabledTools: [] };
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -34,11 +35,11 @@ describe("permission configuration", () => {
 		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-config-"));
 		directories.push(directory);
 		const file = path.join(directory, "nested", "config.json");
-		expect(loadConfig(file)).toEqual({ permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", nativeWorkflows: false });
+		expect(loadConfig(file)).toEqual({ permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", ...defaultToolSettings });
 		saveRuntimeUpdateMode("notify", file);
 		savePermissionMode("auto_edit", file);
 		saveToolActivityMode("off", file);
-		expect(loadConfig(file)).toEqual({ permissions: "auto_edit", runtimeUpdates: "notify", toolActivity: "off", nativeWorkflows: false });
+		expect(loadConfig(file)).toEqual({ permissions: "auto_edit", runtimeUpdates: "notify", toolActivity: "off", ...defaultToolSettings });
 	});
 
 	it("requires an explicit native workflow opt-in and preserves it when saving other settings", () => {
@@ -54,6 +55,26 @@ describe("permission configuration", () => {
 		saveRuntimeUpdateMode("manual", file);
 		saveToolActivityMode("off", file);
 		expect(loadConfig(file).nativeWorkflows).toBe(true);
+	});
+
+	it("keeps an empty allowlist distinct from an absent one and preserves tool lists when saving other settings", () => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-native-tools-"));
+		directories.push(directory);
+		const file = path.join(directory, "config.json");
+
+		expect(loadConfig(file)).not.toHaveProperty("enabledTools");
+		fs.writeFileSync(file, JSON.stringify({ enabledTools: "view_file", disabledTools: false }));
+		expect(loadConfig(file).enabledTools).toEqual([]);
+		expect(loadConfig(file).disabledTools).toEqual([]);
+
+		fs.writeFileSync(file, JSON.stringify({ enabledTools: ["search_web", "", 1, " search_web ", "read_url_content"], disabledTools: [" view_file ", null, "view_file"] }));
+		expect(loadConfig(file)).toMatchObject({ enabledTools: ["search_web", "read_url_content"], disabledTools: ["view_file"] });
+
+		fs.writeFileSync(file, JSON.stringify({ enabledTools: [], disabledTools: ["view_file"] }));
+		savePermissionMode("default", file);
+		saveRuntimeUpdateMode("notify", file);
+		saveToolActivityMode("off", file);
+		expect(loadConfig(file)).toMatchObject({ enabledTools: [], disabledTools: ["view_file"] });
 	});
 
 	it("validates and persists toolActivity modes while defaulting invalid values to compact", () => {
@@ -98,9 +119,9 @@ describe("permission configuration", () => {
 		expect(resolveConfigRoot()).toBe(path.join(customAgentDir, "antigravity-acp-provider"));
 		expect(resolveConfigPath()).toBe(path.join(customAgentDir, "antigravity-acp-provider", "config.json"));
 
-		expect(loadConfig()).toEqual({ permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", nativeWorkflows: false });
+		expect(loadConfig()).toEqual({ permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", ...defaultToolSettings });
 		savePermissionMode("default");
-		expect(loadConfig()).toEqual({ permissions: "default", runtimeUpdates: "automatic", toolActivity: "compact", nativeWorkflows: false });
+		expect(loadConfig()).toEqual({ permissions: "default", runtimeUpdates: "automatic", toolActivity: "compact", ...defaultToolSettings });
 
 		const configFile = path.join(customAgentDir, "antigravity-acp-provider", "config.json");
 		expect(fs.existsSync(configFile)).toBe(true);
@@ -137,7 +158,7 @@ describe("permission configuration", () => {
 			JSON.stringify({ permissions: "auto_edit", runtimeUpdates: "manual" }),
 		);
 
-		expect(loadConfig()).toEqual({ permissions: "auto_edit", runtimeUpdates: "manual", toolActivity: "compact", nativeWorkflows: false });
+		expect(loadConfig()).toEqual({ permissions: "auto_edit", runtimeUpdates: "manual", toolActivity: "compact", ...defaultToolSettings });
 		const targetFile = path.join(fakeHome, ".pi", "agent", "antigravity-acp-provider", "config.json");
 		expect(fs.existsSync(targetFile)).toBe(true);
 	});
@@ -158,7 +179,7 @@ describe("permission configuration", () => {
 		directories.push(customAgentDir);
 		process.env.PI_CODING_AGENT_DIR = customAgentDir;
 
-		expect(loadConfig()).toEqual({ permissions: "auto_edit", runtimeUpdates: "notify", toolActivity: "compact", nativeWorkflows: false });
+		expect(loadConfig()).toEqual({ permissions: "auto_edit", runtimeUpdates: "notify", toolActivity: "compact", ...defaultToolSettings });
 		const targetFile = path.join(customAgentDir, "antigravity-acp-provider", "config.json");
 		expect(fs.existsSync(targetFile)).toBe(true);
 		expect(fs.readFileSync(path.join(defaultAntigravityDir, "config.json"), "utf8")).toBe(
@@ -180,10 +201,10 @@ describe("permission configuration", () => {
 		fs.mkdirSync(path.dirname(target), { recursive: true });
 		const existing = JSON.stringify({ permissions: "default", runtimeUpdates: "manual" });
 		fs.writeFileSync(target, existing);
-		expect(loadConfig()).toEqual({ permissions: "default", runtimeUpdates: "manual", toolActivity: "compact", nativeWorkflows: false });
+		expect(loadConfig()).toEqual({ permissions: "default", runtimeUpdates: "manual", toolActivity: "compact", ...defaultToolSettings });
 		expect(fs.readFileSync(target, "utf8")).toBe(existing);
 		fs.unlinkSync(target);
-		expect(loadConfig()).toEqual({ permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", nativeWorkflows: false });
+		expect(loadConfig()).toEqual({ permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", ...defaultToolSettings });
 		expect(fs.existsSync(path.join(path.dirname(target), "sessions.json"))).toBe(false);
 		expect(fs.existsSync(path.join(source, "sessions.json"))).toBe(true);
 	});

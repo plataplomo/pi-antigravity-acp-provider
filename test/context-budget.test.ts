@@ -6,6 +6,8 @@ import { usageFromPrompt } from "../src/stream/usage.js";
 
 const LIMIT = 32_000;
 const IMAGE = { type: "image" as const, data: "aGVsbG8=", mimeType: "image/png" };
+const TOOL_IMAGE = { type: "image" as const, data: "dG9vbA==", mimeType: "image/png" };
+const STEER_IMAGE = { type: "image" as const, data: "c3RlZXI=", mimeType: "image/jpeg" };
 function assistant(content: AssistantMessage["content"]): AssistantMessage {
 	return { role: "assistant", content, api: "antigravity-acp", provider: "antigravity-acp", model: "auto",
 		usage: usageFromPrompt({ stopReason: "end_turn" }), stopReason: "toolUse", timestamp: 2 };
@@ -62,6 +64,40 @@ describe("bounded context reconstruction", () => {
 		const context = toolContext("x".repeat(40_000));
 		context.messages[0] = { role: "user", content: request, timestamp: 1 };
 		expect(buildPromptParts(context, true).prompt.at(-1)).toEqual({ type: "text", text: request });
+	});
+
+	it.each(["parked", "warm", "fresh"] as const)("preserves batched steers and late parallel results (%s)", (mode) => {
+		const context = toolContext("first");
+		context.messages[1] = assistant([
+			{ type: "toolCall", id: "call-1", name: "read", arguments: {} },
+			{ type: "toolCall", id: "call-2", name: "read", arguments: {} },
+		]);
+		context.messages[2] = { ...result(""), content: [TOOL_IMAGE] };
+		const firstSteer = "STEER_START" + "s".repeat(40_000) + "STEER_END";
+		context.messages.push(
+			result("x".repeat(40_000) + "SECOND_TAIL", "call-2"),
+			{ role: "system", content: "NEW_RULE", timestamp: 4 },
+			{ role: "user", content: [{ type: "text", text: firstSteer }, STEER_IMAGE], timestamp: 5 },
+			{ role: "user", content: "/plan just as text", timestamp: 6 },
+		);
+		const { prompt } = buildPromptParts(context, mode !== "warm", mode === "warm" ? 2 : 0, mode === "parked" ? 1 : undefined);
+		const resource = resourceText(prompt[0]);
+		const history = mode === "warm" ? resource : resource.slice(resource.indexOf("# Prior conversation"));
+		expect(history.length).toBeLessThanOrEqual(LIMIT);
+		expect(history).toContain("## Tool result (read id=call-1)");
+		expect(history).toContain("## Tool result (read id=call-2)");
+		expect(history).toContain("SECOND_TAIL");
+		expect(history).not.toContain("STEER_START");
+		expect(history).not.toContain(TOOL_IMAGE.data);
+		if (mode !== "warm") expect(history).toContain("[tool call read id=call-1]");
+		expect(prompt.filter((block) => block.type === "image")).toEqual([TOOL_IMAGE, STEER_IMAGE]);
+		expect(prompt[prompt.findIndex((block) => block.type === "image") - 1]).toEqual({
+			type: "text", text: "\n\n## Tool result (read id=call-1)",
+		});
+		expect(prompt.slice(-4)).toEqual([
+			{ type: "text", text: firstSteer }, STEER_IMAGE,
+			{ type: "text", text: "\n\n" }, { type: "text", text: "\u200B/plan just as text" },
+		]);
 	});
 
 	it("keeps a small tool result whole even when call arguments are huge", () => {
@@ -124,10 +160,13 @@ describe("bounded context reconstruction", () => {
 		}
 	});
 
-	it("records omitted images in tool-result history", () => {
+	it("records omitted images in older tool-result history", () => {
 		const context = toolContext("");
 		context.messages[2] = { ...result(""), content: [IMAGE] };
-		expect(resourceText(buildPromptParts(context, true).prompt[0])).toContain("[image omitted]");
+		context.messages.push(assistant([{ type: "text", text: "Done" }]), { role: "user", content: "NEW_REQUEST", timestamp: 5 });
+		const { prompt } = buildPromptParts(context, true);
+		expect(resourceText(prompt[0])).toContain("[image omitted]");
+		expect(prompt.filter((block) => block.type === "image")).toEqual([]);
 	});
 
 	it("bounds warm external deltas and explicitly sends an unseen request", () => {

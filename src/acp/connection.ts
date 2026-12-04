@@ -3,6 +3,8 @@ import {
 	methods,
 	PROTOCOL_VERSION,
 	type ClientConnection,
+	type CreateElicitationRequest,
+	type CreateElicitationResponse,
 	RequestError,
 	type AuthenticateRequest,
 	type InitializeResponse,
@@ -36,6 +38,7 @@ const DEFAULT_OPERATION_TIMEOUT_MS = 120_000;
 export interface AntigravityConnectionHandlers {
 	onUpdate?: (notification: SessionNotification) => void | Promise<void>;
 	onPermission?: (request: RequestPermissionRequest) => Promise<RequestPermissionResponse>;
+	onElicitation?: (request: CreateElicitationRequest) => Promise<CreateElicitationResponse>;
 }
 
 export interface AntigravityConnectionOptions extends AntigravityProcessOptions {
@@ -54,7 +57,7 @@ export class AntigravityAcpConnection {
 	readonly process: AntigravityProcess;
 	readonly initialized: Promise<InitializeResponse>;
 	private readonly connection: ClientConnection;
-	private readonly nativeWorkflows: boolean;
+	private readonly sessionToolMetadata: { antigravity: { enabledTools?: string[]; disabledTools: string[] } };
 	private readonly diagnostics: AcpDiagnostics;
 	private readonly operationTimeoutMs: number;
 	private readonly promptIdleTimeoutMs: number;
@@ -69,7 +72,14 @@ export class AntigravityAcpConnection {
 
 	constructor(options: AntigravityConnectionOptions) {
 		this.handlers = options.handlers ?? {};
-		this.nativeWorkflows = options.nativeWorkflows ?? loadConfig().nativeWorkflows;
+		const { nativeWorkflows, enabledTools, disabledTools } = loadConfig();
+		const disabled = new Set(disabledTools);
+		// Suppress the built-in workflow skill unless opted in; a user deny always wins.
+		if (!(options.nativeWorkflows ?? nativeWorkflows)) disabled.add("run_workflow");
+		this.sessionToolMetadata = { antigravity: {
+			...(enabledTools === undefined ? {} : { enabledTools: enabledTools.filter((name) => !disabled.has(name)) }),
+			disabledTools: [...disabled],
+		} };
 		this.operationTimeoutMs = options.operationTimeoutMs ?? DEFAULT_OPERATION_TIMEOUT_MS;
 		this.promptIdleTimeoutMs = options.promptIdleTimeoutMs ?? 10 * 60_000;
 		this.promptWorkIdleTimeoutMs = options.promptWorkIdleTimeoutMs ?? 60 * 60_000;
@@ -127,15 +137,31 @@ export class AntigravityAcpConnection {
 					release?.();
 				}
 			})
+			.onRequest(methods.client.elicitation.create, async ({ params: request }) => {
+				const sessionId = "sessionId" in request && typeof request.sessionId === "string" ? request.sessionId : undefined;
+				if (sessionId) this.exhaustion.get(sessionId)?.noteProgress();
+				const release = sessionId ? this.watchdogs.get(sessionId)?.hold() : undefined;
+				try {
+					return (await this.handlers.onElicitation?.(request)) ?? { action: "cancel" };
+				} finally {
+					release?.();
+				}
+			})
 			.onNotification(methods.client.session.update, async ({ params: notification }) => {
 				this.watchdogs.get(notification.sessionId)?.noteUpdate(notification);
 				this.exhaustion.get(notification.sessionId)?.noteProgress();
 				if (notification.update.sessionUpdate === "config_option_update") {
 					this.updateSessionState(notification.sessionId, notification.update);
 				} else if (notification.update.sessionUpdate === "current_mode_update") {
+					const { currentModeId } = notification.update;
 					const state = this.getSessionState(notification.sessionId);
-					if (state.modes) this.sessions.set(notification.sessionId, {
-						...state, modes: { ...state.modes, currentModeId: notification.update.currentModeId },
+					const selector = findSessionSelector(state, "mode");
+					this.sessions.set(notification.sessionId, {
+						...state,
+						...(state.modes ? { modes: { ...state.modes, currentModeId } } : {}),
+						...(selector && state.configOptions ? { configOptions: state.configOptions.map(
+							(option) => option === selector ? { ...selector, currentValue: currentModeId } : option,
+						) } : {}),
 					});
 				}
 				await this.handlers.onUpdate?.(notification);
@@ -147,6 +173,7 @@ export class AntigravityAcpConnection {
 				clientCapabilities: {
 					fs: { readTextFile: false, writeTextFile: false },
 					terminal: false,
+					...(this.handlers.onElicitation ? { elicitation: { form: {} } } : {}),
 				},
 				clientInfo: {
 					name: "pi-antigravity-acp-provider",
@@ -192,13 +219,6 @@ export class AntigravityAcpConnection {
 		);
 	}
 
-	private sessionToolMetadata() {
-		// run_workflow materializes its built-in skill into the workspace. Use the
-		// server's tool filter rather than deleting files or changing the session cwd.
-		// An explicit empty filter also clears a filter persisted by an older session.
-		return { antigravity: { disabledTools: this.nativeWorkflows ? [] : ["run_workflow"] } };
-	}
-
 	async newSession(
 		cwd: string,
 		signal?: AbortSignal,
@@ -207,7 +227,7 @@ export class AntigravityAcpConnection {
 		await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.new, { cwd, mcpServers, _meta: this.sessionToolMetadata() }),
+				this.connection.agent.request(methods.agent.session.new, { cwd, mcpServers, _meta: this.sessionToolMetadata }),
 				this.operationTimeoutMs,
 				"session/new",
 			),
@@ -216,7 +236,7 @@ export class AntigravityAcpConnection {
 		if (typeof response?.sessionId !== "string" || !response.sessionId) {
 			throw new AntigravityAcpError("protocol", "Invalid ACP new-session response");
 		}
-		const session = { ...response, ...decodeSessionState(response) };
+		const session = { ...this.sessions.get(response.sessionId), ...response, ...decodeSessionState(response) };
 		this.sessions.set(session.sessionId, session);
 		return session;
 	}
@@ -230,7 +250,7 @@ export class AntigravityAcpConnection {
 		await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.load, { sessionId, cwd, mcpServers, _meta: this.sessionToolMetadata() }),
+				this.connection.agent.request(methods.agent.session.load, { sessionId, cwd, mcpServers, _meta: this.sessionToolMetadata }),
 				this.operationTimeoutMs,
 				"session/load",
 			),
@@ -248,7 +268,7 @@ export class AntigravityAcpConnection {
 		await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.resume, { sessionId, cwd, mcpServers, _meta: this.sessionToolMetadata() }),
+				this.connection.agent.request(methods.agent.session.resume, { sessionId, cwd, mcpServers, _meta: this.sessionToolMetadata }),
 				this.operationTimeoutMs,
 				"session/resume",
 			),
@@ -294,6 +314,7 @@ export class AntigravityAcpConnection {
 	async setMode(sessionId: string, modeId: string, signal?: AbortSignal): Promise<void> {
 		await this.initialize(signal);
 		if (await this.setSelector(sessionId, "mode", modeId, signal)) return;
+		const previousModes = this.getSessionState(sessionId).modes;
 		await this.withAbort(
 			this.withDeadline(
 				this.connection.agent.request(methods.agent.session.setMode, { sessionId, modeId }),
@@ -303,7 +324,10 @@ export class AntigravityAcpConnection {
 			signal,
 		);
 		const state = this.getSessionState(sessionId);
-		if (state.modes) this.sessions.set(sessionId, { ...state, modes: { ...state.modes, currentModeId: modeId } });
+		// An empty legacy reply implies success only if no explicit mode state arrived.
+		if (previousModes && state.modes === previousModes) {
+			this.sessions.set(sessionId, { ...state, modes: { ...previousModes, currentModeId: modeId } });
+		}
 	}
 
 	getSessionState(sessionId: string): SessionState {
@@ -452,7 +476,14 @@ export class AntigravityAcpConnection {
 		});
 		// agy retries a 429 without updating or answering; fail the prompt before the idle watchdog.
 		const exhaustion = new ResourceExhaustionTracker((message) => {
-			rejectStall(new AntigravityAcpError("quota", message));
+			const nextRetryMs = exhaustion.nextRetryDelayMs;
+			rejectStall(new AntigravityAcpError("quota", message, {
+				details: {
+					reason: "rate_limited",
+					retries: exhaustion.retryCount,
+					...(nextRetryMs === undefined ? {} : { nextRetryMs: Math.round(nextRetryMs) }),
+				},
+			}));
 			void this.close().catch(() => undefined);
 		});
 		this.watchdogs.set(request.sessionId, watchdog);

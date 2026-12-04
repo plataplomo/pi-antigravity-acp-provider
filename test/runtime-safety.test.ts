@@ -20,6 +20,7 @@ import { piToolFingerprint, PiMcpBridge } from "../src/mcp/bridge.js";
 const fakeAgent = fileURLToPath(new URL("./fixtures/fake-agent.mjs", import.meta.url));
 const model: Model<"antigravity-acp"> = { id: "gemini-test", name: "Test", api: "antigravity-acp", provider: "antigravity-acp", baseUrl: "", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000000, maxTokens: 8192 };
 const tools = [{ name: "echo", description: "Echo", parameters: Type.Object({ text: Type.String() }) }];
+const toolImage = { type: "image" as const, data: "dG9vbA==", mimeType: "image/png" };
 const roots: string[] = [];
 const runtimes: AntigravityRuntime[] = [];
 afterEach(async () => {
@@ -84,7 +85,7 @@ describe("permission policy and lifecycle", () => {
 		expect(entries().filter((entry) => entry.method === "session/prompt")).toHaveLength(1);
 	});
 
-	it.each(["mode-drift", "config-options-mode-drift"])("closes a server that unexpectedly changes permission policy: %s", async (scenario) => {
+	it.each(["mode-drift", "config-options-mode-drift", "config-options-legacy-mode-drift"])("closes a server that unexpectedly changes permission policy: %s", async (scenario) => {
 		const { runtime } = setup(scenario, "default");
 		const message = await turn(runtime, [user("hello")]);
 		expect(message.stopReason).toBe("error"); expect(message.errorMessage).toContain("permission mode unexpectedly");
@@ -141,7 +142,7 @@ describe("early lifecycle and setup cancellation", () => {
 describe("host permission mode negotiation", () => {
 	const hostModes = ["default", "accept-edits", "auto", "plan"];
 
-	it.each([undefined, "config-options"])("confirms the advertised edit-policy alias (%s)", async (scenario) => {
+	it.each([undefined, "config-options", "config-options-early"])("confirms the advertised edit-policy alias (%s)", async (scenario) => {
 		const { runtime, entries } = setup(scenario, "auto_edit", undefined, { modeIds: hostModes });
 		expect((await turn(runtime, [user("hello")])).stopReason).toBe("stop");
 		expect(entries().find((entry) => entry.method === "session/prompt")?.mode).toBe("accept-edits");
@@ -170,8 +171,8 @@ describe("host permission mode negotiation", () => {
 		expect(connections).toHaveLength(1);
 	});
 
-	it("rejects an ignored alias selection", async () => {
-		const { runtime, entries } = setup("config-options-ignored-mode", "auto_edit", undefined, { modeIds: hostModes });
+	it.each(["config-options-ignored-mode", "legacy-mode-contradiction"])("rejects an ignored alias selection (%s)", async (scenario) => {
+		const { runtime, entries } = setup(scenario, "auto_edit", undefined, { modeIds: hostModes });
 		expect((await turn(runtime, [user("hello")])).errorMessage).toContain("did not confirm");
 		expect(entries().some((entry) => entry.method === "session/prompt")).toBe(false);
 	});
@@ -531,6 +532,57 @@ describe("instruction updates during continuations", () => {
 	});
 });
 
+describe("steering during Pi tool continuations", () => {
+	it.each([
+		["use bridge", "after"],
+		["use bridge", "before"],
+		["use bridge", "rewritten"],
+		["permission", "after"],
+		["native question", "after"],
+	] as const)("sends the steer immediately when it arrives with a %s result (%s)", async (request, order) => {
+		const { runtime, connections, entries } = setup(undefined, "default");
+		const options = { sessionId: "steered", apiKey: "test-key" };
+		const original = user(request);
+		const older = order === "rewritten"
+			? Array.from({ length: 4 }, (_, index) => user(`Older untrusted context ${index}`, index - 4))
+			: [];
+		const first = await drain(runtime.stream(model, { tools, messages: [...older, original] }, options));
+		expect(first.stopReason).toBe("toolUse");
+		const call = first.content.find((block) => block.type === "toolCall");
+		if (!call) throw new Error("missing Pi tool");
+		const resultText = request === "native question" ? '{"action":"accept","content":{"q1":"2"}}'
+			: (request === "use bridge" ? "x".repeat(40_000) : "") + "Pi result";
+		const result: Context["messages"][number] = {
+			role: "toolResult", toolCallId: call.id, toolName: call.name,
+			content: [{ type: "text", text: resultText }, ...(request === "use bridge" ? [toolImage] : [])],
+			...(request === "permission" ? {
+				details: { kind: PERMISSION_RESULT_KIND, requestId: call.id, optionId: "allow-once", cancelled: false },
+			} : {}),
+			isError: false, timestamp: 2,
+		};
+		const steers = request === "use bridge" ? [user("Include the image in your explanation.", 3)] : [];
+		steers.push(user("Please stop and summarize instead.", 4));
+		const continued = [original, first, ...(order === "before" ? [...steers, result] : [result, ...steers])];
+		const response = await drain(runtime.stream({ ...model, input: ["text", "image"] }, { tools, messages: continued }, options));
+
+		expect(response.stopReason).toBe("stop");
+		const prompts = entries().filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(2);
+		expect(prompts[1]?.prompt).toEqual(expect.arrayContaining([
+			{ type: "text", text: "Please stop and summarize instead." },
+			expect.objectContaining({ type: "resource", resource: expect.objectContaining({
+				text: expect.stringContaining(`[tool call ${call.name} id=${call.id}]`),
+			}) }),
+		]));
+		expect(JSON.stringify(prompts[1]?.prompt)).toContain(request === "native question" ? "q1" : "Pi result");
+		if (request === "use bridge") expect(prompts[1]?.prompt).toEqual(expect.arrayContaining([
+			toolImage, { type: "text", text: "Include the image in your explanation." },
+		]));
+		expect(connections).toHaveLength(2);
+		expect(connections[0]?.process.alive).toBe(false);
+	});
+});
+
 describe("abort cleanup", () => {
 	it.each(["use bridge", "permission"])("answers parked requests on abort and keeps a healthy process: %s", async (text) => {
 		const { runtime } = setup();
@@ -666,7 +718,7 @@ describe("abort cleanup", () => {
 		expect(binding.connection.cancel).not.toHaveBeenCalled(); expect(binding.connection.close).not.toHaveBeenCalled();
 	});
 
-	it("clears parked Pi tools when the ACP turn ends early and completes the next toolResult turn without hanging", async () => {
+	it.each([false, true])("replays late tool results when the ACP turn ends early (steered=%s)", async (steered) => {
 		const { runtime, entries } = setup("early-tool-turn-end");
 		const first = await drain(runtime.stream(model, { tools, messages: [user("bridge")] }, { sessionId: "early-end", apiKey: "test-key" }));
 		expect(first.stopReason).toBe("toolUse");
@@ -678,12 +730,13 @@ describe("abort cleanup", () => {
 		}, { timeout: 2000 });
 
 		const second = await Promise.race([
-			drain(runtime.stream(model, {
+			drain(runtime.stream({ ...model, input: ["text", "image"] }, {
 				tools,
 				messages: [
 					user("bridge"),
 					first,
-					{ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "late tool result" }], isError: false, timestamp: 2 },
+					{ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "late tool result" }, toolImage], isError: false, timestamp: 2 },
+					...(steered ? [user("Summarize instead.", 3)] : []),
 				],
 			}, { sessionId: "early-end", apiKey: "test-key" })),
 			new Promise<never>((_, reject) => setTimeout(() => reject(new Error("stream hung after early ACP turn end")), 2000)),
@@ -692,6 +745,8 @@ describe("abort cleanup", () => {
 		const prompts = entries().filter((entry) => entry.method === "session/prompt");
 		expect(prompts).toHaveLength(2);
 		expect(JSON.stringify(prompts[1]?.prompt)).toContain("late tool result");
+		expect(prompts[1]?.prompt).toContainEqual(toolImage);
+		if (steered) expect(prompts[1]?.prompt).toEqual(expect.arrayContaining([{ type: "text", text: "Summarize instead." }]));
 	});
 
 	it("fails the Pi stream instead of hanging if runQueued resolves without finishing the writer", async () => {
@@ -725,6 +780,11 @@ describe("quota exhaustion", () => {
 		expect(message.errorMessage).not.toMatch(/\b429\b|rate limit|try again in|reset in/iu);
 		const resetAt = Date.parse(/Resets at (\S+)\.$/u.exec(message.errorMessage!)![1]!);
 		expect(Math.abs(resetAt - (Date.now() + 231 * 60_000))).toBeLessThan(60_000);
+		expect(message.diagnostics).toEqual([expect.objectContaining({
+			type: "antigravity-acp:error",
+			error: expect.objectContaining({ code: "quota" }),
+			details: { reason: "account_exhausted", model: expect.any(String), resetAt: new Date(resetAt).toISOString() },
+		})]);
 		const snapshot = await runtime.snapshot();
 		expect(snapshot.bindings).toBe(1);
 		expect(snapshot.processes[0]?.alive).toBe(true);
@@ -760,6 +820,10 @@ describe("quota exhaustion", () => {
 		const message = await turn(runtime, [user("Reply with exactly: PONG")], "exhausted");
 		expect(message.stopReason).toBe("error");
 		expect(message.errorMessage).toMatch(/^Antigravity quota exceeded:/u);
+		expect(message.diagnostics?.[0]).toMatchObject({
+			error: { code: "quota" },
+			details: { reason: "rate_limited", retries: 3 },
+		});
 		expect(isRetryableAssistantError(message)).toBe(false);
 		expect(store.get("exhausted")?.messageCount ?? 0).toBe(0);
 	});

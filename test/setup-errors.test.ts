@@ -10,7 +10,7 @@ describe("Intel macOS runtime setup guidance", () => {
 	it("adds conditional upstream guidance to an Intel initialize timeout and retains its cause", () => {
 		const cause = new AcpOperationTimeoutError("initialize", 90_000, "SyntaxWarning: invalid escape sequence");
 		const error = runtimeSetupError(cause, release);
-		expect(error).toMatchObject({ code: "spawn", cause });
+		expect(error).toMatchObject({ code: "timeout", cause });
 		expect(error.message).toContain("initialize timed out after 90000ms");
 		expect(error.message).toContain("antigravity-cli/issues/1393");
 		expect(error.message).toContain("Hardened Runtime/libffi");
@@ -31,6 +31,7 @@ describe("Intel macOS runtime setup guidance", () => {
 		const error = runtimeSetupError(cause, { ...release, platform });
 		expect(error.message).not.toContain("issues/1393");
 		expect(error.message).toContain("trusted manual installation");
+		expect(error.code).toBe(cause instanceof AcpOperationTimeoutError ? "timeout" : "spawn");
 		expect(error.cause).toBe(cause);
 	});
 
